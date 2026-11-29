@@ -169,16 +169,29 @@ TTL was sent no later.  This has the required properties:
 Because the deadline is derived from the persisted deactivation instants rather
 than from per-send observations, it stays sound even if a send was recorded in
 memory but the process crashed before that observation reached disk.  Per-tier
-`last_sent_at` is still kept for reporting and is flushed lazily (continuously
-by the ticker, and always by operator calls) to keep the query path cheap.
+`last_sent_at` is still kept for reporting; the query path only updates memory,
+and the background writer (nudged by the 200 ms ticker and by every operator
+call) flushes those observations without ever blocking an answer.
 
 ## Durability
 
-* State changes are written to a temporary file, `fsync`ed, and atomically
-  `os.replace`d over the previous document.
-* The new state is published in memory **only after** that write succeeds.  If
-  saving fails, the API returns `500` naming the problem and the previous
-  configuration remains active both in memory and on disk.
+* All disk writes run on one dedicated **background writer thread**; the state
+  lock only ever guards in-memory data and is never held across `fsync` /
+  `os.replace`.  Consequently a slow or stalled disk cannot delay a UDP answer —
+  DNS keeps answering from the current in-memory configuration while a write is
+  still in flight.
+* State changes (a TTL lowering, a scheduled switch) are published in memory
+  immediately and the API call returns only once the writer has durably
+  persisted them (temp file + `fsync` + atomic `os.replace`).  So an
+  acknowledged change survives a restart even when the write finishes after the
+  response was prepared.
+* If a write fails, the API returns `500` naming the problem, but the new
+  configuration stays active in memory and the writer keeps retrying in the
+  background until the document reaches disk.  The previous on-disk document is
+  untouched until an atomic replace succeeds.
+* Answer statistics recorded while a write is running (or failing) stay in
+  memory and are coalesced into the next flush round; nothing counted on the
+  query path is lost.
 * All deadline inputs are absolute UNIX epochs, so a restart — even a long one —
   reproduces the same expiry instant, including a switch that fell due while the
   process was down.

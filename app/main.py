@@ -164,6 +164,13 @@ def create_app(
             ticker.join(timeout=2)
             if responder is not None:
                 responder.stop()
+            # Final best-effort flush of any unsaved statistics, then stop the
+            # background writer.  Never inline disk I/O here for long.
+            try:
+                store.flush(durable=False)
+            except Exception:
+                log.exception("final state flush failed")
+            store.close()
 
     app = FastAPI(
         title="Mirror DNS switchover",

@@ -5,18 +5,20 @@ section; other names get ``NXDOMAIN`` and other query types for the name get
 ``NOERROR`` with no answers.  The responder is authoritative for exactly one
 name and never recurses.
 
-Sending and bookkeeping are coupled deliberately.  ``dnslib``'s stock
-``DNSHandler`` sends the packed reply after ``resolver.resolve`` returns, which
-would leave a window where a switch could take effect between choosing the old
-address and sending it.  Our handler keeps the store lock from the moment an
-answer is selected until the datagram has been handed to the kernel, re-decides
-the answer immediately before packing (so a scheduled switch that fell due
-while the request was queued is honoured), and records the send with the
-post-send clock.  Hence
+The query path never performs disk I/O.  ``dnslib``'s stock ``DNSHandler``
+sends the packed reply after ``resolver.resolve`` returns, which would leave a
+window where a switch could take effect between choosing the old address and
+sending it.  Our handler keeps the in-memory state lock from the moment an
+answer is selected until the datagram has been handed to the kernel,
+re-decides the answer immediately before packing (so a scheduled switch that
+fell due while the request was queued is honoured), and records the send with
+the post-send clock.  Persistence is the store's background writer's job, so a
+slow disk cannot delay an answer.  Hence
 
-* no old-address answer is emitted once the switch has taken effect, and
+* no old-address answer is emitted once the switch has taken effect,
 * every recorded send instant is at or after the real send, so the reported
-  expiry is never earlier than a real downstream cache expiry.
+  expiry is never earlier than a real downstream cache expiry, and
+* a query is answered even while a state write is still in flight.
 """
 
 from __future__ import annotations

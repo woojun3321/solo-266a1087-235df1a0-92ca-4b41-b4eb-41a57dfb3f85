@@ -38,9 +38,22 @@ Persistence
 -----------
 Everything above is a function of absolute UNIX epochs stored in one JSON
 document, so the final answer is identical after a restart.  Writes are atomic
-(temporary file + fsync + ``os.replace``) and a new state is published in
-memory only after the document has been written: if saving fails, the previous
-configuration remains active both in memory and on disk.
+(temporary file + fsync + ``os.replace``).
+
+Disk I/O never runs under the state lock and never on the DNS query path.  A
+single background **writer thread** owns every write; other threads hand it the
+newest state through a one-slot pending queue.  Consequently
+
+* a slow (or stalled) disk cannot delay a UDP answer: the query path only ever
+  takes the in-memory state lock, which the writer releases before doing I/O;
+* configuration changes are published in memory immediately (DNS keeps
+  answering from the current configuration while the write is still in flight)
+  and the API call returns only once the writer has durably persisted them, so
+  an acknowledged TTL lowering or scheduled switch survives a restart even when
+  the write finishes later;
+* answer statistics accumulated while a write is running stay in memory and are
+  picked up by a later flush round; if a write fails, the unsaved state remains
+  queued and the writer keeps retrying until it lands on disk.
 """
 
 from __future__ import annotations
@@ -54,7 +67,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator, List, Optional
+from typing import Callable, List, Optional
 
 log = logging.getLogger(__name__)
 
@@ -75,7 +88,44 @@ class ConflictError(ConfigError):
 
 
 class StorageError(Exception):
-    """The state document could not be saved."""
+    """The state document could not be saved (durability not yet achieved)."""
+
+
+@dataclass
+class _FlushTicket:
+    """Completion signal for one durable write."""
+
+    event: threading.Event = field(default_factory=threading.Event)
+    error: Optional[BaseException] = None
+
+    def fail(self, exc: BaseException) -> None:
+        self.error = exc
+        self.event.set()
+
+    def complete(self) -> None:
+        self.event.set()
+
+    def wait(self) -> None:
+        self.event.wait()
+        if self.error is not None:
+            raise StorageError(
+                f"could not save state: {self.error}; the new configuration is "
+                "already active in memory and will be retried in the background"
+            ) from self.error
+
+
+@dataclass
+class _WriteRequest:
+    """One unit of work for the background writer.
+
+    A request holds a detached snapshot of the state that has to reach disk,
+    plus every ticket waiting on its durability.  When a newer request supersedes
+    an unsent one, the waiters move to the newer request: once *any* newer state
+    is durable, an older one no longer needs its own write.
+    """
+
+    state: "State"
+    tickets: List[_FlushTicket] = field(default_factory=list)
 
 
 @dataclass
@@ -148,12 +198,14 @@ class Answer:
 class AnswerLease:
     """Handle yielded by :meth:`Store.answer_context`; holds the store lock."""
 
-    __slots__ = ("_store", "answer", "sent_at")
+    __slots__ = ("_store", "answer", "sent_at", "finalised")
 
     def __init__(self, store: "Store", answer: Optional[Answer]) -> None:
         self._store = store
         self.answer = answer
         self.sent_at: Optional[float] = None
+        # Set when a scheduled switch is finalised while this lease is held.
+        self.finalised = False
 
     @property
     def address(self) -> Optional[str]:
@@ -272,7 +324,12 @@ def _opt_float(value) -> Optional[float]:
 
 
 class Store:
-    """Thread-safe, crash-safe store and state machine."""
+    """Thread-safe, crash-safe store and state machine.
+
+    Disk writes are performed by one dedicated background thread; the state
+    lock only ever guards in-memory data and is therefore never held across
+    ``fsync``/``os.replace``.  See the module docstring for the full model.
+    """
 
     def __init__(
         self,
@@ -287,11 +344,26 @@ class Store:
         self._dirty = False
         self._last_flush = 0.0
         self._state = self._load()
+
+        # Background writer plumbing.  ``_wake`` guards only the pending slot;
+        # it is a separate lock from ``_lock`` so the writer can do slow disk
+        # I/O without ever blocking an answer on either lock.
+        self._wake = threading.Lock()
+        self._wake_event = threading.Event()
+        self._pending: Optional[_WriteRequest] = None
+        self._closed = False
+        self._writer = threading.Thread(
+            target=self._writer_loop, name="state-writer", daemon=True
+        )
+        self._writer.start()
+
         # A scheduled switch may have taken effect while the process was down;
-        # finalising is deterministic and idempotent.
+        # finalising is deterministic and idempotent.  The resulting write is
+        # best effort and handed to the writer, never done inline.
         with self._lock:
             if self._finalise_locked(self._state, self._clock()):
-                self._save_locked(best_effort=True)
+                self._dirty = True
+                self._enqueue_locked()
 
     # ------------------------------------------------------------------ #
     @property
@@ -313,46 +385,168 @@ class Store:
             ) from exc
 
     # -- persistence ---------------------------------------------------- #
-    def _write_locked(self, state: State, best_effort: bool = False) -> None:
-        """Atomically write ``state``.  Caller holds the lock."""
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(state.to_dict(), indent=2, sort_keys=True)
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=self.path.name + ".",
-                suffix=".tmp",
-                dir=str(self.path.parent),
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                if self.path.is_dir():
-                    raise IsADirectoryError(
-                        f"{self.path} is a directory, not a state file"
-                    )
-                os.replace(tmp_name, self.path)
-            except BaseException:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                raise
-        except OSError as exc:
-            self._dirty = True
-            if best_effort:
-                log.warning("could not persist state to %s: %s", self.path, exc)
-                return
-            raise StorageError(
-                f"could not save state to {self.path}: {exc}; "
-                "the previous configuration remains active"
-            ) from exc
-        self._dirty = False
-        self._last_flush = self._clock()
+    def _atomic_write(self, state: State) -> None:
+        """Atomically write ``state`` to :attr:`path`.
 
-    def _save_locked(self, best_effort: bool = False) -> None:
-        self._write_locked(self._state, best_effort=best_effort)
+        Runs on the writer thread only and never under :attr:`_lock`, so a slow
+        ``fsync`` cannot stall the DNS query path.
+        """
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(state.to_dict(), indent=2, sort_keys=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=self.path.name + ".",
+            suffix=".tmp",
+            dir=str(self.path.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if self.path.is_dir():
+                raise IsADirectoryError(
+                    f"{self.path} is a directory, not a state file"
+                )
+            os.replace(tmp_name, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def _enqueue_locked(self, ticket: Optional[_FlushTicket] = None) -> None:
+        """Hand the current in-memory state to the writer.
+
+        Caller holds :attr:`_lock`.  A ``ticket`` makes the caller wait for this
+        specific state to become durable; best-effort callers (the ticker, the
+        query path) pass none.
+        """
+        snapshot = State.from_dict(self._state.to_dict())
+        with self._wake:
+            if self._closed:
+                raise StorageError("store is closed")
+            if self._pending is None:
+                self._pending = _WriteRequest(state=snapshot)
+            else:
+                # A newer state supersedes the queued one.  Existing tickets
+                # move across: when the newest state is durable, every state
+                # that preceded it is effectively durable as well.
+                self._pending.state = snapshot
+            if ticket is not None:
+                self._pending.tickets.append(ticket)
+            self._wake_event.set()
+
+    def _writer_loop(self) -> None:
+        """Single writer: coalesces pending states and retries failures."""
+        while True:
+            self._wake_event.wait()
+            with self._wake:
+                if self._closed and self._pending is None:
+                    return
+                request = self._pending
+                if request is None:
+                    # Spurious wake with nothing to do: park again unless we
+                    # are shutting down (handled above).
+                    self._wake_event.clear()
+                    continue
+            with self._lock:
+                self._mark_flushed_locked(request)
+            try:
+                self._atomic_write(request.state)
+            except BaseException as exc:  # disk full, slow FS error, ...
+                log.warning("could not persist state to %s: %s", self.path, exc)
+                with self._wake:
+                    if self._pending is request:
+                        tickets = list(request.tickets)
+                        if self._closed:
+                            # Give up on shutdown; callers already saw/handled
+                            # the pending state in memory.
+                            self._pending = None
+                            for ticket in tickets:
+                                ticket.fail(exc)
+                            return
+                        # Keep the failed state queued and retry on the next
+                        # wake; unsaved statistics survive this way too.
+                        self._wake_event.clear()
+                    else:
+                        # Superseded while the write was failing: move our
+                        # waiters onto the newer request and loop immediately.
+                        self._pending.tickets.extend(request.tickets)
+                        self._wake_event.set()
+                        continue
+                for ticket in tickets:
+                    ticket.fail(exc)
+                request.tickets.clear()  # failed waiters already got their error
+                # Wait for either a newer state or the periodic retry signal.
+                if self._wake_event.wait(timeout=max(0.1, self._flush_interval)):
+                    continue
+                with self._wake:
+                    if self._closed and self._pending is None:
+                        return
+                    self._wake_event.set()
+                continue
+
+            with self._wake:
+                if self._pending is request:
+                    self._pending = None
+                    tickets = list(request.tickets)
+                    if self._closed:
+                        # Last queued state is now durable and nothing new can
+                        # be enqueued: the writer is done.
+                        self._wake_event.set()
+                        for ticket in tickets:
+                            ticket.complete()
+                        return
+                    self._wake_event.clear()
+                else:
+                    # A newer state arrived while we were writing.  Our waiters
+                    # must wait for that newer write, not complete now.
+                    self._pending.tickets.extend(request.tickets)
+                    self._wake_event.set()
+                    tickets = []
+            for ticket in tickets:
+                ticket.complete()
+
+    def flush(self, durable: bool = True) -> None:
+        """Block until the current state has been written successfully.
+
+        ``durable=False`` only schedules a best-effort background write.
+        """
+        ticket: Optional[_FlushTicket] = None
+        with self._lock:
+            if durable:
+                ticket = _FlushTicket()
+                self._enqueue_locked(ticket=ticket)
+            elif self._dirty or self._pending is not None:
+                self._enqueue_locked()
+            else:
+                return
+        if ticket is not None:
+            ticket.wait()
+
+    def _mark_flushed_locked(self, request: "_WriteRequest") -> None:
+        """Bookkeeping when ``request`` is about to be written.
+
+        Called under :attr:`_lock` by the writer.  The in-memory state is only
+        clean if it is exactly what this write is about to persist; any change
+        or observation recorded in the meantime keeps the state dirty for the
+        next round.
+        """
+        self._last_flush = self._clock()
+        if (
+            self._pending is None or self._pending is request
+        ) and self._state.to_dict() == request.state.to_dict():
+            self._dirty = False
+
+    def close(self) -> None:
+        """Stop the writer after one final best-effort flush."""
+        with self._wake:
+            if self._closed:
+                return
+            self._closed = True
+            self._wake_event.set()
+        self._writer.join(timeout=10)
 
     # -- read-only views ------------------------------------------------ #
     def snapshot(self) -> State:
@@ -369,7 +563,8 @@ class Store:
         with self._lock:
             if now is None:
                 now = self._clock()
-            self._finalise_locked(self._state, now)
+            if self._finalise_locked(self._state, now):
+                self._enqueue_locked()
             return self._describe_locked(now)
 
     def expiry(self, now: Optional[float] = None) -> dict:
@@ -377,7 +572,8 @@ class Store:
         with self._lock:
             if now is None:
                 now = self._clock()
-            self._finalise_locked(self._state, now)
+            if self._finalise_locked(self._state, now):
+                self._enqueue_locked()
             return self._describe_locked(now)
 
     # -- DNS hot path ---------------------------------------------------- #
@@ -396,14 +592,18 @@ class Store:
         decision and the send.  ``mark_sent`` reads the clock *after* the
         datagram left, so a recorded instant is never before the real send and
         ``sent_at + ttl`` is never earlier than a downstream cache expiry.
+
+        No disk I/O happens here: a finalised switch and the recorded send only
+        mark the in-memory state dirty; the background writer flushes them.
         """
         with self._lock:
             now = self._clock()
-            self._finalise_locked(self._state, now)
+            finalised = self._finalise_locked(self._state, now)
             lease = AnswerLease(self, self._decide_locked(now))
             try:
                 yield lease
             finally:
+                finalised = finalised or lease.finalised
                 answer = lease.answer
                 if record and answer is not None and answer.old and answer.sent:
                     sent_at = (
@@ -412,10 +612,17 @@ class Store:
                         else self._clock()
                     )
                     self._record_locked(answer, sent_at)
+                    # An observation always needs a (later) flush, whether or
+                    # not a switch was also finalised here.
+                    finalised = True
+            if finalised:
+                self._enqueue_locked()
 
     def _refresh_locked(self, lease: "AnswerLease") -> Optional[Answer]:
         now = self._clock()
-        self._finalise_locked(self._state, now)
+        lease.finalised = lease.finalised or self._finalise_locked(
+            self._state, now
+        )
         lease.answer = self._decide_locked(now)
         return lease.answer
 
@@ -567,14 +774,24 @@ class Store:
 
     # -- maintenance ------------------------------------------------------ #
     def tick(self) -> None:
-        """Finalise a due scheduled switch and flush observations."""
+        """Finalise a due scheduled switch and schedule observation flushes.
+
+        Never performs disk I/O itself: everything is handed to the writer, so
+        a slow disk cannot stall this loop or the query path.  The one-slot
+        queue coalesces bursts: statistics recorded while a write is in flight
+        stay in memory and are included in the next round, and writes that fail
+        are retried by the writer until they land.
+        """
         with self._lock:
             now = self._clock()
             changed = self._finalise_locked(self._state, now)
             if changed:
-                self._save_locked(best_effort=True)
-            elif self._dirty and (now - self._last_flush) >= self._flush_interval:
-                self._save_locked(best_effort=True)
+                self._enqueue_locked()
+            elif self._dirty and self._pending is None:
+                # Nothing in flight: hand the newest observations over now.
+                # While a write is already pending they simply ride the next
+                # round, so no extra I/O is generated.
+                self._enqueue_locked()
 
     # -- internals -------------------------------------------------------- #
     def _finalise_locked(self, state: State, now: float) -> bool:
@@ -605,11 +822,21 @@ class Store:
             # A due switch always wins over a new operation.
             self._finalise_locked(working, now)
             fn(working, now)
-            # Write first, publish second: if saving fails, the previous
-            # configuration stays active in memory and on disk.
-            self._write_locked(working)
+            if working.to_dict() == self._state.to_dict():
+                # Idempotent no-op: nothing new to persist.
+                return self._describe_locked(now)
+            # Publish in memory first: DNS answers immediately use the new
+            # configuration, even while the write is still in flight.
             self._state = working
-            return self._describe_locked(now)
+            self._dirty = True
+            ticket = _FlushTicket()
+            self._enqueue_locked(ticket=ticket)
+            description = self._describe_locked(now)
+        # Block outside the state lock: a slow disk must not stall answers.
+        # On failure the in-memory change stays active and the writer retries;
+        # the API surfaces the error as 500 until durability is achieved.
+        ticket.wait()
+        return description
 
     def _describe_locked(self, now: float) -> dict:
         state = self._state
